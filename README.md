@@ -219,7 +219,7 @@ The ecosystem deliberately uses polyglot persistence:
 
 - Supabase PostgreSQL stores admin profiles, products, inventory, employees,
   and structured activity logs.
-- MongoDB Atlas stores customer orders created by the public storefront.
+- MongoDB Atlas stores customer accounts and canonical order records in the `orders` collection. Logged-in customer history remains embedded in user documents for the storefront; the admin API merges those legacy records without duplicating canonical orders.
 
 The order-management routes bridge these stores during fulfillment. Dispatch
 updates the MongoDB order status, decrements Supabase inventory, marks products

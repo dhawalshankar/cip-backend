@@ -30,21 +30,30 @@ router.get('/', requireAuth, async (req, res) => {
   try {
     await connectMongo();
 
-    const users = await User.find(
-      { 'orders.0': { $exists: true } },
-      { name: 1, email: 1, phone: 1, orders: 1 }
-    ).lean();
+    const [users, storedOrders] = await Promise.all([
+      User.find(
+        { 'orders.0': { $exists: true } },
+        { name: 1, email: 1, phone: 1, orders: 1 }
+      ).lean(),
+      mongoose.connection.collection('orders').find({}).toArray(),
+    ]);
 
-    const allOrders = users.flatMap(user =>
-      (user.orders || []).map(order => ({
-        ...order,
-        // "paid" → "pending" — buyer sees "paid", admin sees "pending"
-        status: order.status === 'paid' ? 'pending' : order.status,
-        name:   order.name  || user.name,
-        email:  order.email || user.email,
-        phone:  order.phone || user.phone,
-      }))
+    const storedOrderIds = new Set(storedOrders.map(order => order.orderId));
+    const legacyOrders = users.flatMap(user =>
+      (user.orders || [])
+        .filter(order => !storedOrderIds.has(order.orderId))
+        .map(order => ({
+          ...order,
+          name:  order.name  || user.name,
+          email: order.email || user.email,
+          phone: order.phone || user.phone,
+        }))
     );
+    const allOrders = [...storedOrders, ...legacyOrders].map(order => ({
+      ...order,
+      // "paid" → "pending" — buyer sees "paid", admin sees "pending"
+      status: order.status === 'paid' ? 'pending' : order.status,
+    }));
 
     allOrders.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
 
@@ -69,15 +78,16 @@ router.patch('/:id/status', requireAuth, async (req, res) => {
   try {
     await connectMongo();
 
-    const user = await User.findOne({ 'orders.orderId': id });
-    if (!user)
+    const orderCollection = mongoose.connection.collection('orders');
+    const [user, storedOrder] = await Promise.all([
+      User.findOne({ 'orders.orderId': id }),
+      orderCollection.findOne({ orderId: id }),
+    ]);
+    const orderIndex = user ? user.orders.findIndex(o => o.orderId === id) : -1;
+    if (!storedOrder && orderIndex === -1)
       return res.status(404).json({ message: 'Order not found' });
 
-    const orderIndex = user.orders.findIndex(o => o.orderId === id);
-    if (orderIndex === -1)
-      return res.status(404).json({ message: 'Order not found' });
-
-    const order = user.orders[orderIndex];
+    const order = storedOrder || user.orders[orderIndex];
 
     // ── On dispatch — reduce stock in Supabase ─────────────
     if (status === 'dispatched') {
@@ -116,9 +126,14 @@ router.patch('/:id/status', requireAuth, async (req, res) => {
     }
 
     // ── Update status in MongoDB ───────────────────────────
-    user.orders[orderIndex].status = status;
-    user.markModified('orders');
-    await user.save();
+    if (storedOrder) {
+      await orderCollection.updateOne({ orderId: id }, { $set: { status } });
+    }
+    if (orderIndex !== -1) {
+      user.orders[orderIndex].status = status;
+      user.markModified('orders');
+      await user.save();
+    }
 
     // ── Activity log ───────────────────────────────────────
     const { error: logErr } = await supabase.from('activity_logs').insert({
@@ -129,8 +144,8 @@ router.patch('/:id/status', requireAuth, async (req, res) => {
       entity_id:   id,
       changes: {
         status_changed_to: status,
-        customer_name:     order.name  || user.name,
-        customer_email:    order.email || user.email,
+        customer_name:     order.name  || user?.name,
+        customer_email:    order.email || user?.email,
         amount:            order.amount,
       },
     });
